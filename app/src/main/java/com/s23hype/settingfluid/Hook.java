@@ -25,23 +25,45 @@ public class Hook implements IXposedHookLoadPackage {
     static int mode=0;
     static float strength=.8f,speed=1f;
     static boolean observing=false, loggedConfig=false;
+    static boolean rvDraw=false, nestedDraw=false;
+    static final Set<String> loggedViews=new HashSet<>();
     static final Handler main=new Handler(Looper.getMainLooper());
     static float clamp(float x,float lo,float hi){return Math.max(lo,Math.min(hi,x));}
 
     @Override public void handleLoadPackage(XC_LoadPackage.LoadPackageParam p) {
         if(!"com.android.settings".equals(p.packageName))return;
-        XposedBridge.log("SettingFluid 0.3 loaded in "+p.processName);
+        XposedBridge.log("SettingFluid 0.4 loaded in "+p.processName);
         Class<?> rv=XposedHelpers.findClassIfExists("androidx.recyclerview.widget.RecyclerView",p.classLoader);
         if(rv!=null)try {
             XposedHelpers.findAndHookMethod(rv,"dispatchOnScrolled",int.class,int.class,new XC_MethodHook(){
                 @Override protected void afterHookedMethod(MethodHookParam m){
                     View v=(View)m.thisObject;
-                    if(!isSettings(v.getContext()))return;
-                    scroll(v).record(-(Integer)m.args[1]);
+                    try {
+                        if(!observing)init(v.getContext().getApplicationContext());
+                        if(mode==0||strength==0)return;
+                        scroll(v).record(-(Integer)m.args[1]);
+                        v.postInvalidateOnAnimation();
+                    }catch(Throwable t){XposedBridge.log("SettingFluid scroll: "+t);}
                 }
             });
             XposedBridge.log("SettingFluid: RecyclerView scroll callback installed");
         }catch(Throwable t){XposedBridge.log("SettingFluid: RecyclerView fallback "+t);}
+        if(rv!=null)rvDraw=installDraw(rv,true);
+        Class<?> ns=XposedHelpers.findClassIfExists("androidx.core.widget.NestedScrollView",p.classLoader);
+        if(ns!=null){
+            nestedDraw=installDraw(ns,false);
+            try {
+                XposedHelpers.findAndHookMethod(ns,"onScrollChanged",int.class,int.class,int.class,int.class,new XC_MethodHook(){
+                    @Override protected void afterHookedMethod(MethodHookParam m){
+                        try{
+                            View v=(View)m.thisObject;
+                            if(!observing)init(v.getContext().getApplicationContext());
+                            if(mode!=0&&strength!=0)v.postInvalidateOnAnimation();
+                        }catch(Throwable t){XposedBridge.log("SettingFluid nested: "+t);}
+                    }
+                });
+            }catch(Throwable t){XposedBridge.log("SettingFluid nested fallback: "+t);}
+        }
         XposedHelpers.findAndHookMethod(Activity.class,"onResume",new XC_MethodHook(){
             @Override protected void afterHookedMethod(MethodHookParam m){
                 try {
@@ -61,6 +83,34 @@ public class Hook implements IXposedHookLoadPackage {
             }
         });
     }
+    static boolean installDraw(Class<?> cls,boolean list){
+        try {
+            XposedHelpers.findAndHookMethod(cls,"dispatchDraw",android.graphics.Canvas.class,new XC_MethodHook(){
+                @Override protected void beforeHookedMethod(MethodHookParam m){
+                    try{
+                        ViewGroup host=(ViewGroup)m.thisObject;
+                        if(!observing)init(host.getContext().getApplicationContext());
+                        if(mode==0||strength==0)return;
+                        ViewGroup content=host;
+                        if(!list){
+                            if(host.getChildCount()==0||!(host.getChildAt(0) instanceof ViewGroup))return;
+                            content=(ViewGroup)host.getChildAt(0);
+                        }
+                        Scroll state=scroll(host);
+                        long now=System.nanoTime();
+                        double dt=state.frame==0?1./60:Math.max(.002,Math.min(.05,(now-state.frame)*1e-9));
+                        state.frame=now;
+                        if(render(host,content,list,dt)){
+                            host.postInvalidateOnAnimation();
+                            if(content!=host)content.postInvalidateOnAnimation();
+                        }
+                    }catch(Throwable t){XposedBridge.log("SettingFluid draw: "+t);}
+                }
+            });
+            XposedBridge.log("SettingFluid draw hook: "+cls.getName());
+            return true;
+        }catch(Throwable t){XposedBridge.log("SettingFluid draw fallback: "+t);return false;}
+    }
     static boolean isSettings(Context c){return c!=null&&"com.android.settings".equals(c.getPackageName());}
     static void init(Context c){
         refresh(c);
@@ -79,7 +129,8 @@ public class Hook implements IXposedHookLoadPackage {
                 speed=q.getColumnCount()>2?clamp(q.getInt(2)/100f,.5f,1.5f):1;
                 if(mode==0||strength==0){for(View v:new ArrayList<>(rows.keySet()))restore(v);scrolls.clear();}
                 for(View v:new ArrayList<>(roots.keySet()))if(v!=null)v.postInvalidateOnAnimation();
-                if(!loggedConfig){XposedBridge.log("SettingFluid: configuration received, mode="+mode);loggedConfig=true;}
+                for(View v:new ArrayList<>(scrolls.keySet()))if(v!=null)v.postInvalidateOnAnimation();
+                XposedBridge.log("SettingFluid: configuration received, mode="+mode+" strength="+strength+" speed="+speed);
             }
         }catch(Throwable t){XposedBridge.log("SettingFluid config: "+t);}
     }
@@ -101,7 +152,7 @@ public class Hook implements IXposedHookLoadPackage {
     }
     static final class Root {long last;boolean error;}
     static final class Scroll {
-        float pending,velocity;boolean callback,seen;int y;
+        float pending,velocity;boolean callback,seen;int y;long frame;
         WeakHashMap<View,Integer> tops=new WeakHashMap<>();
         void record(int dy){if(dy!=0){pending+=dy;callback=true;}}
     }
@@ -119,8 +170,8 @@ public class Hook implements IXposedHookLoadPackage {
         ViewGroup g=(ViewGroup)v;
         boolean list=v instanceof AbsListView||recycler(v);
         boolean sv=v instanceof ScrollView||nested(v);
-        if(list)return render(g,g,true,dt);
-        if(sv && g.getChildCount()>0 && g.getChildAt(0) instanceof ViewGroup)return render(g,(ViewGroup)g.getChildAt(0),false,dt);
+        if(list)return rvDraw&&recycler(v)?false:render(g,g,true,dt);
+        if(sv && g.getChildCount()>0 && g.getChildAt(0) instanceof ViewGroup){if(nestedDraw&&nested(v))return false;return render(g,(ViewGroup)g.getChildAt(0),false,dt);}
         boolean active=false;
         for(int i=0;i<g.getChildCount();i++)active|=walk(g.getChildAt(i),dt);
         return active;
@@ -130,7 +181,7 @@ public class Hook implements IXposedHookLoadPackage {
         float density=host.getResources().getDisplayMetrics().density;
         float delta=0;
         if(list){
-            if(s.callback){delta=s.pending;s.pending=0;}
+            if(s.pending!=0){delta=s.pending;s.pending=0;}
             else {
                 ArrayList<Integer> shifts=new ArrayList<>();
                 for(int i=0;i<content.getChildCount();i++){
@@ -148,7 +199,8 @@ public class Hook implements IXposedHookLoadPackage {
         float raw=clamp((float)(delta/density/dt),-4200,4200);
         s.velocity+=(raw-s.velocity)*(1-(float)Math.exp(-dt/.035));
         if(Math.abs(s.velocity)<4)s.velocity=0;
-        float flow=clamp(s.velocity/1150f,-1,1),energy=Math.abs(flow);
+        float flow=clamp(s.velocity/750f,-1,1),energy=Math.abs(flow);
+        if(energy>.08f&&loggedViews.add(host.getClass().getName()))XposedBridge.log("SettingFluid active: "+host.getClass().getName()+" mode="+mode+" velocity="+s.velocity);
         boolean active=s.velocity!=0;
         float height=Math.max(1,host.getHeight());
         for(int i=0;i<content.getChildCount();i++){
