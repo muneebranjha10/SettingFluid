@@ -12,6 +12,10 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
+      - name: Test animation physics
+        run: |
+          javac -d /tmp/motion-tests app/src/main/java/com/s23hype/settingfluid/Spring.java tests/SpringTest.java
+          java -cp /tmp/motion-tests com.s23hype.settingfluid.SpringTest
       - run: gradle :app:assembleDebug
       - uses: actions/upload-artifact@v4
         with:
